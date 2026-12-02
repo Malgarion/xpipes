@@ -15,6 +15,9 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include <sched.h>
+#include <liburing.h>
+#include <sys/eventfd.h>
+#include <limits.h>
 //==============================================================================================================
 extern char **environ;
 //==============================================================================================================
@@ -221,50 +224,189 @@ static int send_partition(int fd, const struct job *job, int input) {
 	return 0;
 }
 //==============================================================================================================
-struct input_feeder {
+struct ring_feed {
+	struct ring_feed *next;
 	struct job *job;
+	struct input_block *block;
+	size_t offset;
 	int fd;
+	bool in_flight, waiting_writable, done;
 };
+//==============================================================================================================
+static struct {
+	struct io_uring ring;
+	pthread_mutex_t lock;
+	pthread_cond_t completed;
+	pthread_t thread;
+	struct ring_feed *feeds;
+	int wake_fd;
+	bool stopping;
+} input_ring = {
+	.lock = PTHREAD_MUTEX_INITIALIZER,
+	.completed = PTHREAD_COND_INITIALIZER,
+};
+//==============================================================================================================
+static void wake_input_ring(void) {
+	uint64_t value = 1;
+	ssize_t result;
+	do {
+		result = write(input_ring.wake_fd, &value, sizeof value);
+	} while (result < 0 && errno == EINTR);
+	if (result < 0 && errno != EAGAIN) die("wake input ring", errno);
+}
+//==============================================================================================================
+static void arm_input_ring_wake(void) {
+	struct io_uring_sqe *sqe = io_uring_get_sqe(&input_ring.ring);
+	if (!sqe) die("queue input ring wake", EBUSY);
+	io_uring_prep_poll_add(sqe, input_ring.wake_fd, POLLIN);
+	io_uring_sqe_set_data(sqe, NULL);
+}
+//==============================================================================================================
+static bool prepare_feed(struct ring_feed *feed) {
+	if (feed->in_flight) return false;
 
-static void *feed_blocks(void *argument) {
-	struct input_feeder *feed = argument;
 	struct job *job = feed->job;
-	int fd = feed->fd;
-
-	pthread_mutex_lock(&job->input_lock);
-	for (;;) {
-		while (!job->block_head && !job->input_done)
-			pthread_cond_wait(&job->input_ready, &job->input_lock);
-
-		struct input_block *block = job->block_head;
-		if (!block) break;
-
-		job->block_head = NULL;
-		job->block_tail = NULL;
-		pthread_mutex_unlock(&job->input_lock);
-
-		while (block) {
-			struct input_block *next = block->next;
-
-			if (fd >= 0) {
-				int error = write_all(fd, block->data, block->length);
-				if (error == EPIPE) {
-					close(fd);
-					fd = -1;
-				} else check(error, "write command stdin");
+	if (!feed->block) {
+		pthread_mutex_lock(&job->input_lock);
+		if (feed->fd < 0) {
+			while (job->block_head) {
+				struct input_block *block = job->block_head;
+				job->block_head = block->next;
+				free(block);
 			}
-
-			free(block);
-			block = next;
+			job->block_tail = NULL;
 		}
 
-		pthread_mutex_lock(&job->input_lock);
-	}
-	pthread_mutex_unlock(&job->input_lock);
-	if (fd >= 0) close(fd);
-	return NULL;
-}
+		feed->block = job->block_head;
+		if (feed->block) {
+			job->block_head = feed->block->next;
+			if (!job->block_head) job->block_tail = NULL;
+		}
+		bool finished = job->input_done && !feed->block;
+		pthread_mutex_unlock(&job->input_lock);
 
+		if (finished) return true;
+		if (!feed->block) return false;
+	}
+
+	struct io_uring_sqe *sqe = io_uring_get_sqe(&input_ring.ring);
+	if (!sqe) die("queue worker stdin", EBUSY);
+	if (feed->waiting_writable) {
+		io_uring_prep_poll_add(sqe, feed->fd, POLLOUT);
+	} else {
+		io_uring_prep_write(sqe, feed->fd, feed->block->data + feed->offset,
+				   (unsigned)(feed->block->length - feed->offset), 0);
+	}
+	io_uring_sqe_set_data(sqe, feed);
+	feed->in_flight = true;
+	return false;
+}
+//==============================================================================================================
+static void complete_feed(struct ring_feed *feed, int result) {
+	feed->in_flight = false;
+
+	if (feed->waiting_writable) {
+		if (result == -EINTR) return;
+		if (result < 0) die("poll worker stdin", -result);
+		feed->waiting_writable = false;
+		return;
+	}
+	if (result == -EINTR) return;
+	if (result == -EAGAIN) {
+		feed->waiting_writable = true;
+		return;
+	}
+	if (result == -EPIPE) {
+		close(feed->fd);
+		feed->fd = -1;
+	} else {
+		if (result <= 0) die("write worker stdin", result < 0 ? -result : EIO);
+		feed->offset += (size_t)result;
+		if (feed->offset < feed->block->length) return;
+	}
+
+	free(feed->block);
+	feed->block = NULL;
+	feed->offset = 0;
+}
+//==============================================================================================================
+static void *run_input_ring(void *unused) {
+	(void)unused;
+	arm_input_ring_wake();
+
+	for (;;) {
+		pthread_mutex_lock(&input_ring.lock);
+		if (input_ring.stopping) {
+			pthread_mutex_unlock(&input_ring.lock);
+			return NULL;
+		}
+
+		struct ring_feed **link = &input_ring.feeds;
+		while (*link) {
+			struct ring_feed *feed = *link;
+			if (prepare_feed(feed)) {
+				*link = feed->next;
+				if (feed->fd >= 0) close(feed->fd);
+				feed->done = true;
+				pthread_cond_broadcast(&input_ring.completed);
+			} else {
+				link = &feed->next;
+			}
+		}
+		pthread_mutex_unlock(&input_ring.lock);
+
+		while (io_uring_sq_ready(&input_ring.ring)) {
+			int result = io_uring_submit(&input_ring.ring);
+			if (result == -EINTR) continue;
+			if (result <= 0) die("submit input ring", result < 0 ? -result : EIO);
+		}
+
+		struct io_uring_cqe *cqe;
+		int result;
+		do {
+			result = io_uring_wait_cqe(&input_ring.ring, &cqe);
+		} while (result == -EINTR);
+		if (result < 0) die("wait for input ring", -result);
+
+		do {
+			struct ring_feed *feed = io_uring_cqe_get_data(cqe);
+			result = cqe->res;
+			io_uring_cqe_seen(&input_ring.ring, cqe);
+
+			if (feed) {
+				complete_feed(feed, result);
+			} else {
+				if (result < 0 && result != -EINTR)
+					die("poll input ring wake", -result);
+				uint64_t value;
+				ssize_t n;
+				do {
+					n = read(input_ring.wake_fd, &value, sizeof value);
+				} while (n < 0 && errno == EINTR);
+				if (n < 0 && errno != EAGAIN) die("read input ring wake", errno);
+				arm_input_ring_wake();
+			}
+		} while (io_uring_peek_cqe(&input_ring.ring, &cqe) == 0);
+	}
+}
+//==============================================================================================================
+static void start_ring_feed(struct ring_feed *feed, struct job *job, int fd) {
+	*feed = (struct ring_feed){ .job = job, .fd = fd };
+
+	pthread_mutex_lock(&input_ring.lock);
+	feed->next = input_ring.feeds;
+	input_ring.feeds = feed;
+	pthread_mutex_unlock(&input_ring.lock);
+	wake_input_ring();
+}
+//==============================================================================================================
+static void wait_ring_feed(struct ring_feed *feed) {
+	pthread_mutex_lock(&input_ring.lock);
+	while (!feed->done)
+		pthread_cond_wait(&input_ring.completed, &input_ring.lock);
+	pthread_mutex_unlock(&input_ring.lock);
+}
+//==============================================================================================================
 static void drain_ordered_job(struct state *state, struct job *job, int output) {
 	char buffer[65536];
 	size_t capacity = 0;
@@ -284,6 +426,7 @@ static void drain_ordered_job(struct state *state, struct job *job, int output) 
 	}
 	close(output);
 }
+//==============================================================================================================
 static bool run_job(struct job *job, struct state *state, const posix_spawnattr_t *attributes) {
 	char **command = state->command;
 	pid_t child;
@@ -292,19 +435,18 @@ static bool run_job(struct job *job, struct state *state, const posix_spawnattr_
 	if (error) {
 		fprintf(stderr, "xpipe: %s: %s\n", command[0], strerror(error));
 		if (job->incremental) {
-			struct input_feeder feeder = {job, -1};
-			feed_blocks(&feeder);
+			struct ring_feed feed;
+			start_ring_feed(&feed, job, -1);
+			wait_ring_feed(&feed);
 		}
 		return false;
 	}
 
 	if (job->incremental) {
-		if (fcntl(input, F_SETFL, 0) < 0) die("set command stdin blocking", errno);
-		struct input_feeder feeder = {job, input};
-		pthread_t thread;
-		check(pthread_create(&thread, NULL, feed_blocks, &feeder), "start input feeder");
+		struct ring_feed feed;
+		start_ring_feed(&feed, job, input);
 		drain_ordered_job(state, job, output);
-		check(pthread_join(thread, NULL), "join input feeder");
+		wait_ring_feed(&feed);
 	} else if (state->partition_fd >= 0) {
 		if (fcntl(input, F_SETFL, 0) < 0) die("set command stdin blocking", errno);
 
@@ -655,9 +797,8 @@ static bool refill_batch_reader(struct batch_reader *reader) {
 	reader->length = (size_t)size;
 	return true;
 }
-
-static void queue_batch_blocks(struct job *job,
-			       struct batch_reader *reader, size_t lines) {
+//==============================================================================================================
+static void queue_batch_blocks(struct job *job, struct batch_reader *reader, size_t lines) {
 	while (lines && refill_batch_reader(reader)) {
 		const char *start = reader->buffer + reader->offset;
 		const char *end = reader->buffer + reader->length;
@@ -684,15 +825,15 @@ static void queue_batch_blocks(struct job *job,
 		if (job->block_tail) job->block_tail->next = block;
 		else job->block_head = block;
 		job->block_tail = block;
-		if (was_empty) pthread_cond_signal(&job->input_ready);
 		pthread_mutex_unlock(&job->input_lock);
+		if (was_empty) wake_input_ring();
 	}
 	pthread_mutex_lock(&job->input_lock);
 	job->input_done = true;
-	pthread_cond_signal(&job->input_ready);
 	pthread_mutex_unlock(&job->input_lock);
+	wake_input_ring();
 }
-
+//==============================================================================================================
 static struct job *next_incremental_batch(struct batch_reader *reader) {
 	if (!refill_batch_reader(reader)) return NULL;
 	struct job *job = calloc(1, sizeof *job);
@@ -875,6 +1016,17 @@ int main(int argc, char **argv) {
 		posix_spawnattr_destroy(&attributes);
 		return 0;
 	}
+	if (incremental) {
+		if (state.limit >= UINT_MAX)
+			die("too many jobs for input ring", EOVERFLOW);
+		int result = io_uring_queue_init((unsigned)state.limit + 1,
+						&input_ring.ring, 0);
+		if (result < 0) die("initialize input ring", -result);
+		input_ring.wake_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+		if (input_ring.wake_fd < 0) die("create input ring wake", errno);
+		check(pthread_create(&input_ring.thread, NULL, run_input_ring, NULL),
+		      "start input ring");
+	}
 
 	struct worker_args args = {&state, &attributes};
 	pthread_t *workers = calloc(state.limit, sizeof *workers);
@@ -915,6 +1067,15 @@ int main(int argc, char **argv) {
 
 	for (size_t i = 0; i < worker_count; ++i) pthread_join(workers[i], NULL);
 	pthread_join(output_thread, NULL);
+	if (incremental) {
+		pthread_mutex_lock(&input_ring.lock);
+		input_ring.stopping = true;
+		pthread_mutex_unlock(&input_ring.lock);
+		wake_input_ring();
+		check(pthread_join(input_ring.thread, NULL), "join input ring");
+		io_uring_queue_exit(&input_ring.ring);
+		close(input_ring.wake_fd);
+	}
 	posix_spawnattr_destroy(&attributes);
 	free(workers);
 	if (reader.error) die("read stdin", reader.error);
