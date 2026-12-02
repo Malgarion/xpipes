@@ -66,7 +66,7 @@ parsing explicitly. Child processes inherit standard error.
     adjusted to line boundaries. Run one command per nonempty range,
     subject to the job limit, and stream the output in range order.
     Standard input must be a regular file. For ordered piped input, use
-    **-o**. This mode does not use temporary files.
+    **-o**.
 
 **-h**
 
