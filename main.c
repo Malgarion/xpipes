@@ -24,7 +24,7 @@ struct input_block {
 	size_t length;
 	char data[];
 };
-
+//==============================================================================================================
 struct job {
 	struct input_block *block_head, *block_tail;
 	bool incremental, input_done;
@@ -226,7 +226,7 @@ struct input_feeder {
 	struct job *job;
 	int fd;
 };
-
+//==============================================================================================================
 static int writev_all(int fd, struct iovec *iov, int count) {
 	while (count) {
 		ssize_t size = writev(fd, iov, count);
@@ -249,7 +249,7 @@ static int writev_all(int fd, struct iovec *iov, int count) {
 	}
 	return 0;
 }
-
+//==============================================================================================================
 static void *feed_blocks(void *argument) {
 	struct input_feeder *feed = argument;
 	struct job *job = feed->job;
@@ -304,7 +304,7 @@ static void *feed_blocks(void *argument) {
 	if (fd >= 0) close(fd);
 	return NULL;
 }
-
+//==============================================================================================================
 static void drain_ordered_job(struct state *state, struct job *job, int output) {
 	char buffer[65536];
 	size_t capacity = 0;
@@ -324,6 +324,7 @@ static void drain_ordered_job(struct state *state, struct job *job, int output) 
 	}
 	close(output);
 }
+//==============================================================================================================
 static bool run_job(struct job *job, struct state *state, const posix_spawnattr_t *attributes) {
 	char **command = state->command;
 	pid_t child;
@@ -695,7 +696,7 @@ static bool refill_batch_reader(struct batch_reader *reader) {
 	reader->length = (size_t)size;
 	return true;
 }
-
+//==============================================================================================================
 static void queue_batch_blocks(struct job *job,
 			       struct batch_reader *reader, size_t lines) {
 	while (lines && refill_batch_reader(reader)) {
@@ -732,7 +733,7 @@ static void queue_batch_blocks(struct job *job,
 	pthread_cond_signal(&job->input_ready);
 	pthread_mutex_unlock(&job->input_lock);
 }
-
+//==============================================================================================================
 static struct job *next_incremental_batch(struct batch_reader *reader) {
 	if (!refill_batch_reader(reader)) return NULL;
 	struct job *job = calloc(1, sizeof *job);
