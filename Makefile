@@ -1,7 +1,6 @@
 CFLAGS ?= -O2 -g
 HELP2MAN ?= help2man
 XPIPE_VERSION ?= 0.1.0
-LDLIBS=-luring
 .PHONY: man clean
 xpipes: main.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 -Wall -Wextra -Wpedantic -pthread $(LDFLAGS) -o $@ $< $(LDLIBS)
